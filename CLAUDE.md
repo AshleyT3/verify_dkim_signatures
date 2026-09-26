@@ -102,6 +102,25 @@ The body-mutation pipeline recurses naturally into attached `.eml` HTML parts vi
 - **Exchange's QP re-encoder is byte-identical to Python's `quopri`** (76-byte wrap,
   `=20` for trailing whitespace) — confirmed by a full-part roundtrip. So a part that
   round-trips through `quopri` unchanged is a part Exchange re-encoded.
+- **Outlook-ORIGIN paired send (2026-09-26) — the highest-yield experiment so far.**
+  Composing in outlook.com and sending to both a Gmail and an Outlook mailbox makes the
+  Gmail-delivered copy the ground truth for what Exchange put on the wire, and holds
+  sender-side serialization constant, so the diff isolates inbound/storage/export mutations
+  alone. The two copies differed by **2 bytes**, and it exposed two things no Gmail-origin
+  sample could:
+  1. **Exchange deletes the line break between `<html>` and `<head>`** — `<html>\r\n<head>`
+     becomes `<html><head>`. Under `simple` body canonicalization that alone is the whole
+     difference between verifying and not. Reversed by the `html-head-CRLF-restore`
+     structure transform.
+  2. **A third QP dialect, `_exchange_qp_encode`**, used when Exchange COMPOSED the message
+     rather than relaying it: `\r\n` stays a hard break, but a bare `\n` is content and is
+     written `=0A` *followed by a soft break* (`=0A=\r\n`), preserving the source's visual
+     line structure. quopri treats a bare LF as a line break and never emits `=0A`, so it
+     silently rewrites the body and loses the bh= match. Both verified byte-exact.
+  Also confirms two earlier speculative fixes were right: this message's `<meta>` is
+  `charset=iso-8859-1` (the utf-8 literal would never have matched) and it is present in
+  the *signed* body, so stripping it is wrong — `meta-kept` is the winning axis here.
+  **Prefer Outlook-origin paired sends** when hunting new mutations.
 - **Second paired send (2026-09-26) — Gmail-origin, 74KB, no attachments.** Reversing only
   `<meta>` injection + `\xc2\xa0`→`&nbsp;` + `&#39;`→`'` reproduces the Gmail-delivered body
   byte-for-byte (73946 of 73946). Two sub-results worth trusting at this scale:

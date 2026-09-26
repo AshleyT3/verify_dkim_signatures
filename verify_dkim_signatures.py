@@ -22,6 +22,7 @@ import dkim.dnsplug
 from dkim.canonicalization import Relaxed, Simple
 import hashlib
 import base64
+import binascii
 import quopri
 import json
 from datetime import datetime, timezone
@@ -1091,6 +1092,34 @@ class DKIMVerifier:
     _APOS_DECODE_RE = re.compile(rb"'")
 
     @staticmethod
+    def _exchange_qp_encode(data):
+        """Quoted-printable encoder matching Exchange's own composer.
+
+        A third dialect, distinct from both quopri and the Ruby mail gem, and
+        the one that appears when Exchange ORIGINATED the message rather than
+        merely relaying it. Its rule for line endings:
+
+        - `\\r\\n` is a hard line break and is emitted literally
+        - a bare `\\n` is CONTENT, escaped `=0A` — and Exchange then also takes
+          a soft break there, emitting `=0A=\\r\\n`, so the encoded output keeps
+          the source's visual line structure
+
+        quopri gets this wrong in both directions: it treats a bare LF as a
+        line break and so never emits `=0A`, which silently rewrites the body
+        and costs the bh= match. Verified byte-exact against the
+        Gmail-delivered copy of an Outlook-composed message.
+        """
+        def chunk(c):
+            # istext=False escapes any stray CR/LF rather than treating it as
+            # structure; the split below has already removed the real breaks.
+            out = binascii.b2a_qp(c, quotetabs=False, istext=False)
+            return out.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
+        return b'\r\n'.join(
+            b'=0A=\r\n'.join(chunk(c) for c in hard_line.split(b'\n'))
+            for hard_line in data.split(b'\r\n')
+        )
+
+    @staticmethod
     def _ruby_mail_qp_encode(data, maxlen=72):
         """Quoted-printable encoder matching Ruby's String#pack("M").
 
@@ -1422,9 +1451,23 @@ class DKIMVerifier:
             ('meta-strip', lambda h: self._MSOFT_META_RE.sub(b'', h)),
             ('meta-kept',  lambda h: h),
         ]
+        # Exchange deletes the line break between <html> and <head>, emitting
+        # `<html><head>` where the signed body had `<html>\r\n<head>`. Two
+        # bytes, and under `simple` body canonicalization that is the whole
+        # difference between verifying and not. Proven on a paired send whose
+        # Outlook-delivered copy differed from its Gmail-delivered copy by
+        # exactly this and nothing else.
+        _html_head_join_re = re.compile(rb'(<html[^>]*>)(<head[\s>])', re.IGNORECASE)
+        structure_options = [
+            ('as-is',              lambda h: h),
+            ('html-head-CRLF-restore',
+                                   lambda h: _html_head_join_re.sub(rb'\1\r\n\2', h)),
+        ]
         html_transforms = [
-            (f'{mlabel} / {clabel}', (lambda h, mf=mf, cf=cf: cf(mf(h))))
+            (f'{mlabel} / {slabel} / {clabel}',
+             (lambda h, mf=mf, sf=sf, cf=cf: cf(sf(mf(h)))))
             for mlabel, mf in meta_options
+            for slabel, sf in structure_options
             for clabel, cf in content_transforms
         ]
         # Whitespace-restoring variants come BEFORE their bare counterparts.
@@ -1450,6 +1493,7 @@ class DKIMVerifier:
         encoders = [
             ('quopri', python_stdlib),
             ('ruby-mail-gem', ruby_mail_gem),
+            ('exchange-composer', self._exchange_qp_encode),
         ]
 
         # Decode each part once, not once per variant. With ~50 variants and

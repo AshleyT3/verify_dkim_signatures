@@ -230,3 +230,4 @@ key-database.json.bak
 # Test corpora / paired-send probe material
 ex/
 Examples-*/
+Examples-*-test/
