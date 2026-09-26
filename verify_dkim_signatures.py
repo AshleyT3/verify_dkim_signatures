@@ -888,6 +888,25 @@ class DKIMVerifier:
                 return True
         return False
 
+    # Trace headers that only Exchange Online writes. An ARC chain is NOT a
+    # reliable Exchange marker: a chain is sealed when a provider RELAYS a
+    # message onward, so mail delivered straight to an outlook.com/hotmail.com
+    # mailbox (the exact case the body-mutation fix exists for) carries no ARC
+    # headers at all. Gating the fix on ARC therefore skipped the most common
+    # case outright.
+    _MSOFT_TRANSIT_MARKERS = (
+        b'x-ms-exchange-organization-',
+        b'x-ms-exchange-crosstenant-',
+        b'x-microsoft-antispam',
+        b'.prod.outlook.com',
+        b'.protection.outlook.com',
+    )
+
+    def _headers_show_microsoft(self, headers_bytes):
+        """True if the message's trace headers show it transited Exchange."""
+        lowered = headers_bytes.lower()
+        return any(marker in lowered for marker in self._MSOFT_TRANSIT_MARKERS)
+
     def _body_hash_matches(self, body, target_bh, canon_name):
         """True if the canonicalized body hashes to the given bh= value."""
         canon_cls = Relaxed if canon_name == 'relaxed' else Simple
@@ -963,7 +982,7 @@ class DKIMVerifier:
                 boundaries.append(tok)
         return boundaries
 
-    def _find_qp_html_part_ranges(self, body_bytes):
+    def _find_html_part_ranges(self, body_bytes):
         """Find byte ranges of each QP-encoded text/html part body.
 
         Returns list of (start, end) offsets into body_bytes pointing at the
@@ -989,11 +1008,20 @@ class DKIMVerifier:
         # headers, must include Content-Transfer-Encoding: quoted-printable,
         # then a blank line. Order within the block isn't fixed, so allow
         # CTE either before or after the CT header.
+        #
+        # Every header may be FOLDED over continuation lines (RFC 5322 2.2.3 —
+        # a following line starting with space or tab). That is not an edge
+        # case: some widely used mailers emit each Content-Type parameter on
+        # its own continuation line,
+        #     Content-Type: text/html;\r\n charset=UTF-8\r\n
+        # so without folding support this regex matched nothing at all for
+        # those senders and Phase 2 silently never ran.
+        header_line = rb'[A-Za-z-]+:[^\r\n]*\r\n(?:[ \t][^\r\n]*\r\n)*'
         part_header_re = re.compile(
             rb'(?:(?<=\r\n)|^)'
-            rb'(?:[A-Za-z-]+:[^\r\n]*\r\n)*?'
-            rb'Content-Type:\s*text/html[^\r\n]*\r\n'
-            rb'(?:[A-Za-z-]+:[^\r\n]*\r\n)*?'
+            rb'(?:' + header_line + rb')*?'
+            rb'Content-Type:\s*text/html[^\r\n]*\r\n(?:[ \t][^\r\n]*\r\n)*'
+            rb'(?:' + header_line + rb')*?'
             rb'\r\n',
             re.IGNORECASE,
         )
@@ -1001,12 +1029,18 @@ class DKIMVerifier:
         results = []
         for m in part_header_re.finditer(body_bytes):
             header_block = body_bytes[m.start():m.end()]
-            if not re.search(rb'(?i)Content-Transfer-Encoding:\s*quoted-printable', header_block):
+            cte_m = re.search(
+                rb'(?i)Content-Transfer-Encoding:\s*([A-Za-z0-9-]+)', header_block)
+            cte = cte_m.group(1).lower().decode() if cte_m else '7bit'
+            # base64 HTML parts are out of scope: the transforms operate on
+            # markup, and a base64 part would need decode/re-encode with the
+            # signer's line width, which is a separate unknown.
+            if cte not in ('quoted-printable', '7bit', '8bit', 'binary'):
                 continue
             body_start = m.end()
             tail = boundary_line_re.search(body_bytes, body_start)
             body_end = (tail.start() + 2) if tail else len(body_bytes)  # +2 keeps the CRLF
-            results.append((body_start, body_end))
+            results.append((body_start, body_end, cte))
         return results
 
     # HTML entity normalizations Microsoft Exchange applies to body content.
@@ -1046,6 +1080,51 @@ class DKIMVerifier:
     # apostrophes elsewhere. The bh= oracle catches any false-positive case.
     _APOS_DECODE_RE = re.compile(rb"'")
 
+    @staticmethod
+    def _ruby_mail_qp_encode(data, maxlen=72):
+        """Quoted-printable encoder matching Ruby's String#pack("M").
+
+        Phase 2 has to re-encode a decoded HTML part into the *signer's* byte
+        form, so the encoder has to be the signer's. Python's quopri is only
+        one dialect; a large share of transactional senders run the Ruby mail
+        gem, whose QuotedPrintable encoding is `[str].pack("M")` on LF-ending
+        text, then LF→CRLF. It differs from quopri in two visible ways:
+
+        - soft line breaks land after 73 payload characters (a 74-byte line
+          including the trailing '='), not 75/76
+        - trailing whitespace before a hard newline is protected by a soft
+          break, `"a  \\n"` → `"a  =\\n\\n"`, where quopri escapes it as `=20`
+
+        `data` is LF-terminated; the caller converts back to CRLF. Verified
+        byte-exact against the untouched text/plain part of a Ruby-generated
+        message that Exchange had mutated only in its HTML part.
+        """
+        out = bytearray()
+        n = 0
+        prev = -1
+        for c in data:
+            if c > 126 or (c < 32 and c != 0x0A and c != 0x09) or c == 0x3D:
+                out += b'=%02X' % c
+                n += 3
+                prev = -1
+            elif c == 0x0A:
+                if prev in (0x20, 0x09):
+                    out += b'=\n'
+                out.append(0x0A)
+                prev = 0x0A
+                n = 0
+            else:
+                out.append(c)
+                prev = c
+                n += 1
+            if n > maxlen:
+                out += b'=\n'
+                n = 0
+                prev = 0x0A
+        if n > 0:
+            out += b'=\n'
+        return bytes(out)
+
     def _attempt_phase2_qp_fix(self, body_bytes, target_bh, canon_name):
         """Phase 2: decode each QP HTML part, strip the meta tag, optionally
         reverse Microsoft's body mutations, then re-encode.
@@ -1066,16 +1145,23 @@ class DKIMVerifier:
 
         Returns (fixed_body_or_None, variant_label).
         """
-        qp_ranges = self._find_qp_html_part_ranges(body_bytes)
-        if not qp_ranges:
+        html_ranges = self._find_html_part_ranges(body_bytes)
+        if not html_ranges:
             return None, 'no QP HTML parts'
 
         # Python's stdlib quopri with CRLF normalization was confirmed
         # byte-exact to Gmail's encoder via paired-sample roundtrip on
-        # a ~9KB HTML body.
+        # a ~9KB HTML body. It is also byte-exact to Exchange Online's own
+        # re-encoder, which is why a body Microsoft touched round-trips
+        # through it unchanged.
         def python_stdlib(raw):
             out = quopri.encodestring(raw, quotetabs=False)
             return out.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
+
+        # Not every signer encodes like Gmail. See _ruby_mail_qp_encode.
+        def ruby_mail_gem(raw):
+            lf = raw.replace(b'\r\n', b'\n')
+            return self._ruby_mail_qp_encode(lf).replace(b'\n', b'\r\n')
 
         def no_entity_reverse(html):
             return html
@@ -1187,6 +1273,18 @@ class DKIMVerifier:
                 collapse_mixed_boundary_crlfs(body)
             )
 
+        # Same pairing but with the UNCONDITIONAL outer-boundary collapse.
+        # Needed because collapse_mixed_boundary_crlfs only collapses a
+        # boundary preceded by base64 when that base64 ends in '==', i.e.
+        # only when the attachment's length happens to be ≡ 1 (mod 3). The
+        # paired-send ground truth carried three attachments sized to end
+        # with each of the three possible base64 paddings, and the
+        # context-aware collapse recovered only the one ending '=='.
+        def outer_boundary_crlfs_and_restore_trailing_space(body):
+            return restore_attachment_header_trailing_space(
+                collapse_outer_boundary_crlfs(body)
+            )
+
         # Reverse Microsoft's rewrite of `Bcc:` headers inside attached
         # message/rfc822 parts. Microsoft uppercases the header name and
         # wraps the address in angle brackets:
@@ -1285,46 +1383,109 @@ class DKIMVerifier:
             html = reverse_safelinks_with_slash_trim(html)
             return html.replace(b"'", b'&#39;')
 
-        # (label, post-strip-html, encoder, body-postprocess)
-        variants = [
-            ('meta-strip only',                                                    no_entity_reverse,          python_stdlib, no_body_post),
-            ('meta-strip + entity-reverse',                                        reverse_entities,           python_stdlib, no_body_post),
-            ('meta-strip + entity-reverse + safelinks-unwrap',                     reverse_safelinks,          python_stdlib, no_body_post),
-            ('meta-strip + entity-reverse + safelinks-unwrap + apostrophe-encode', reverse_safelinks_and_apos, python_stdlib, no_body_post),
-            ('+ outer-boundary-CRLF-collapse',                                     reverse_safelinks_and_apos, python_stdlib, collapse_outer_boundary_crlfs),
-            ('+ mixed-boundary-CRLF-collapse + trailing-space-restore',            reverse_safelinks_and_apos, python_stdlib, mixed_boundary_crlfs_and_restore_trailing_space),
-            ('+ slash-trim + BCC-reverse + MIME-Version-relocation',               reverse_safelinks_trimmed_and_apos, python_stdlib, body_post_all),
+        # Exchange's mutations are INDEPENDENT of one another: whether it
+        # injected a <meta>, rewrapped a link, converted an entity, inserted a
+        # blank line before a boundary, or stripped a trailing space from a
+        # header are separate facts about one message. A hand-picked list of
+        # cumulative variants therefore misses real messages — the paired-send
+        # ground truth needed safelinks slash-trim (which used to live only in
+        # the last variant) together with outer-boundary-CRLF-collapse (only in
+        # an earlier one), a pairing no single entry offered.
+        #
+        # So take the PRODUCT of the two ladders instead of a diagonal through
+        # them. Both are ordered least- to most-aggressive, and `bh=` decides,
+        # so a wider net costs a little time and cannot produce a false fix.
+        html_transforms = [
+            ('meta-strip only',            no_entity_reverse),
+            ('+ entity-reverse',           reverse_entities),
+            ('+ safelinks-unwrap',         reverse_safelinks),
+            ('+ apostrophe-encode',        reverse_safelinks_and_apos),
+            ('+ safelinks-slash-trim',     reverse_safelinks_trimmed_and_apos),
+        ]
+        # Whitespace-restoring variants come BEFORE their bare counterparts.
+        # Under `relaxed` body canonicalization a restored trailing space is
+        # invisible to bh=, so both orderings verify — but only one emits the
+        # signer's actual bytes, and a forensic tool should write those. Trying
+        # restore-first never costs a match: if the original truly had no
+        # trailing space, the bare variant is still tried immediately after
+        # (and under `simple` canonicalization bh= tells them apart anyway).
+        body_transforms = [
+            ('no body fixes',                        no_body_post),
+            ('outer-boundary-collapse + trailing-space-restore',
+                                                     outer_boundary_crlfs_and_restore_trailing_space),
+            ('outer-boundary-CRLF-collapse',         collapse_outer_boundary_crlfs),
+            ('mixed-boundary-collapse + trailing-space-restore',
+                                                     mixed_boundary_crlfs_and_restore_trailing_space),
+            ('all body fixes (BCC-reverse + MIME-Version-relocation)', body_post_all),
+        ]
+        # Every combination is tried under every candidate QP encoder, because
+        # a correct content reversal still fails the oracle if re-encoded in
+        # the wrong dialect. Gmail's dialect is first — it is also Exchange's,
+        # so a part Exchange re-encoded round-trips through it unchanged.
+        encoders = [
+            ('quopri', python_stdlib),
+            ('ruby-mail-gem', ruby_mail_gem),
         ]
 
-        for variant_label, post_strip, encoder, body_post in variants:
-            fixed = body_bytes
-            offset_delta = 0
-            any_stripped = False
-            ok = True
-            for orig_start, orig_end in qp_ranges:
-                start = orig_start + offset_delta
-                end = orig_end + offset_delta
-                part_qp = fixed[start:end]
-                decoded = quopri.decodestring(part_qp)
-                stripped = decoded.replace(self.MSOFT_META_INJECTION, b'')
-                if stripped == decoded:
-                    continue  # no meta in this part
-                any_stripped = True
-                transformed = post_strip(stripped)
-                try:
-                    re_encoded = encoder(transformed)
-                except Exception:
-                    ok = False
-                    break
-                fixed = fixed[:start] + re_encoded + fixed[end:]
-                offset_delta += len(re_encoded) - (end - start)
-            if not ok or not any_stripped:
-                continue
-            fixed = body_post(fixed)
-            if self._body_hash_matches(fixed, target_bh, canon_name):
-                return fixed, variant_label
+        # Decode each part once, not once per variant. With ~50 variants and
+        # multi-megabyte forwarded messages the repeated decode dominated.
+        #
+        # A part encoded 7bit/8bit carries its markup literally, so decode and
+        # re-encode are both the identity and the encoder choice is irrelevant.
+        # Handling those matters: Exchange rewrites links and injects <meta> in
+        # unencoded HTML parts exactly as it does in QP ones, and senders that
+        # emit pure-ASCII HTML (JavaMail, for one) never use QP at all.
+        decoded_parts = []
+        for orig_start, orig_end, cte in html_ranges:
+            part = body_bytes[orig_start:orig_end]
+            is_qp = (cte == 'quoted-printable')
+            decoded = quopri.decodestring(part) if is_qp else part
+            decoded_parts.append((orig_start, orig_end, decoded, is_qp))
 
-        return None, f'tried {len(variants)} variant(s), no match'
+        variant_count = 0
+        for enc_label, encoder in encoders:
+            # The re-encode depends only on the HTML transform and the encoder,
+            # so hoist it out of the body-transform loop.
+            for html_label, post_strip in html_transforms:
+                spliced = body_bytes
+                offset_delta = 0
+                ok = False          # did any transform actually change a part?
+                broke = False
+                for orig_start, orig_end, decoded, is_qp in decoded_parts:
+                    # The <meta> strip is applied here rather than being a
+                    # precondition. Requiring it used to gate the whole search:
+                    # a message whose only mutation was a Safe Links rewrite
+                    # was rejected before a single variant was tried.
+                    transformed = post_strip(
+                        decoded.replace(self.MSOFT_META_INJECTION, b''))
+                    if transformed == decoded:
+                        continue
+                    try:
+                        re_encoded = encoder(transformed) if is_qp else transformed
+                    except Exception:
+                        broke = True
+                        break
+                    ok = True
+                    start = orig_start + offset_delta
+                    end = orig_end + offset_delta
+                    spliced = spliced[:start] + re_encoded + spliced[end:]
+                    offset_delta += len(re_encoded) - (end - start)
+                if broke:
+                    continue
+                for body_label, body_post in body_transforms:
+                    fixed = body_post(spliced)
+                    # A no-op chain (nothing changed in any part and no body
+                    # transform applied) would just re-test the original body.
+                    if not ok and fixed == body_bytes:
+                        continue
+                    variant_count += 1
+                    if self._body_hash_matches(fixed, target_bh, canon_name):
+                        enc_note = enc_label if any(q for *_, q in decoded_parts) else 'no re-encode'
+                        return fixed, f'{html_label} / {body_label} [{enc_note}]'
+            if not any(q for *_, q in decoded_parts):
+                break   # no QP parts: the encoder axis is meaningless, don't repeat
+
+        return None, f'tried {variant_count} variant(s), no match'
 
     def attempt_microsoft_fix(self, message_bytes, file_path, dkim_params, arc_result):
         """Reverse Microsoft Exchange's HTML <meta> injection on DKIM-failing
@@ -1353,15 +1514,6 @@ class DKIMVerifier:
             'message': '',
         }
 
-        # Pre-check: Microsoft must be in the ARC chain. If not, the
-        # meta-tag injection wouldn't have happened and there's nothing
-        # to fix.
-        if not self._arc_has_microsoft(arc_result):
-            out['skipped_reason'] = 'no microsoft.com in ARC chain'
-            out['message'] = out['skipped_reason']
-            self.stats['msoft_fix_skipped_no_msoft'] += 1
-            return out
-
         # Split into header and body.
         header_end = message_bytes.find(b'\r\n\r\n')
         if header_end == -1:
@@ -1371,6 +1523,20 @@ class DKIMVerifier:
             return out
         headers_bytes = message_bytes[:header_end]
         body_bytes = message_bytes[header_end + 4:]
+
+        # Pre-check: the message must have transited Exchange Online, else
+        # the mutations this reverses never happened. ARC alone is not the
+        # test — a provider seals an ARC chain when it RELAYS a message on,
+        # so mail delivered straight into an outlook.com/hotmail.com mailbox
+        # arrives with no ARC headers whatsoever. Exchange's own trace
+        # headers are the reliable marker; ARC is kept as a second signal
+        # for messages that Microsoft relayed rather than delivered.
+        if not (self._arc_has_microsoft(arc_result)
+                or self._headers_show_microsoft(headers_bytes)):
+            out['skipped_reason'] = 'no sign the message transited Microsoft Exchange'
+            out['message'] = out['skipped_reason']
+            self.stats['msoft_fix_skipped_no_msoft'] += 1
+            return out
 
         target_bh = dkim_params.get('bh', '')
         canon_spec = dkim_params.get('c', 'simple/simple')
@@ -1393,9 +1559,11 @@ class DKIMVerifier:
 
         # Phase 2: QP-aware decode/strip/re-encode
         if candidate_body is None:
-            qp_ranges = self._find_qp_html_part_ranges(body_bytes)
-            if qp_ranges:
-                out['phases_attempted'].append(f'Phase 2 (QP re-encode, {len(qp_ranges)} QP HTML part(s))')
+            html_ranges = self._find_html_part_ranges(body_bytes)
+            if html_ranges:
+                kinds = ', '.join(sorted({c for *_, c in html_ranges}))
+                out['phases_attempted'].append(
+                    f'Phase 2 (HTML part rewrite, {len(html_ranges)} part(s): {kinds})')
                 phase2_body, phase2_info = self._attempt_phase2_qp_fix(body_bytes, target_bh, canon_name)
                 if phase2_body is not None:
                     candidate_body = phase2_body
@@ -1417,7 +1585,8 @@ class DKIMVerifier:
                     f'tried {phases_str} — none produced bytes matching signed bh=. '
                     'Other Microsoft mutations may also be involved (e.g. BCC rewrite, '
                     'MIME-Version relocation, header whitespace stripping, extra CRLF '
-                    'insertions near MIME boundaries).'
+                    'insertions near MIME boundaries, re-serialized attachment part '
+                    'headers, or base64 re-wrapping at a different line width).'
                 )
                 self.stats['msoft_fix_failed'] += 1
             return out
@@ -1864,7 +2033,7 @@ class DKIMVerifier:
             report_lines.append(f"Reconstructed via Phase 1 (raw meta-strip): {self.stats['msoft_fix_succeeded_phase1']}")
             report_lines.append(f"Reconstructed via Phase 2 (QP re-encode):   {self.stats['msoft_fix_succeeded_phase2']}")
             report_lines.append(f"Failed (no reconstruction matched bh=):     {self.stats['msoft_fix_failed']}")
-            report_lines.append(f"Skipped — no Microsoft in ARC chain:        {self.stats['msoft_fix_skipped_no_msoft']}")
+            report_lines.append(f"Skipped — no Microsoft transit detected:    {self.stats['msoft_fix_skipped_no_msoft']}")
             report_lines.append(f"Skipped — no meta-tag injection found:      {self.stats['msoft_fix_skipped_no_meta']}")
 
         # Key caching statistics (always present — DB is always active)

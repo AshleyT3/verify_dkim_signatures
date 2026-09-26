@@ -227,3 +227,6 @@ key-database.json.bak
 
 # .eml files (test corpora, user emails, generated .fixed.eml) — never commit
 *.eml
+# Test corpora / paired-send probe material
+ex/
+Examples-*/

@@ -41,18 +41,98 @@ Two phases, both under the one flag:
 - **Phase 1** — raw-byte strip of `<meta http-equiv="Content-Type" content="text/html; charset=utf-8">` (handles non-QP HTML bodies).
 - **Phase 2** — for QP-encoded HTML parts: decode QP → strip meta → optional entity-reversal → re-encode with `quopri.encodestring(data, quotetabs=False)` then CRLF-normalize.
 
-Phase 2 tries variants in order, first `bh=` match wins:
+Phase 2 searches the **product** of an HTML-transform ladder × a body-transform ladder ×
+the QP encoders, first `bh=` match wins. It is a product, not a hand-picked diagonal,
+because Exchange's mutations are independent of each other — the paired-send ground truth
+needed safelinks-slash-trim together with outer-boundary-collapse, a pairing no cumulative
+variant list happened to contain. `bh=` decides, so a wider net cannot produce a false fix.
+
+HTML transforms (cumulative; `meta-strip` always applied):
 1. `meta-strip only`
 2. `+ entity-reverse` — applies `MSOFT_ENTITY_REVERSALS` (currently just `&nbsp;` → `\xc2\xa0`). **Extension point**: add `(entity, raw)` tuples here when new Microsoft entity normalizations are found (em-dash, smart quotes, etc.).
 3. `+ safelinks-unwrap` — applies `_SAFELINKS_HREF_RE.sub(rb'href="\1"', html)` to undo Defender Safe Links URL rewrapping (preserves original URL from `originalsrc=`).
 4. `+ apostrophe-encode` — `'` → `&#39;` (Microsoft DEcodes the numeric entity).
-5. `+ outer-boundary-CRLF-collapse` — body-level regex collapsing `\r\n\r\n--<outer-boundary>` to `\r\n--<outer-boundary>` (Microsoft inserts an empty line before each outer multipart boundary line). Currently scoped to the outermost boundary only.
+5. `+ safelinks-slash-trim` — drops the `/` Safe Links appends to bare-host URLs.
+
+Body transforms (independent of the above):
+1. `no body fixes`
+2. `outer-boundary-collapse + trailing-space-restore`
+3. `outer-boundary-CRLF-collapse` — collapses `\r\n\r\n--<outer-boundary>` to `\r\n--<outer-boundary>` (Microsoft inserts an empty line before each outer multipart boundary line)
+4. `mixed-boundary-collapse + trailing-space-restore` — context-aware, for nested `message/rfc822`
+5. `all body fixes` — adds BCC-reverse and MIME-Version-relocation
+
+QP parts are decoded **once** and the re-encode is hoisted out of the body-transform loop;
+with ~50 combinations and multi-megabyte forwarded messages the repeated decode dominated.
+
+Phase 2 tries every variant under **each candidate QP encoder** (`quopri`, then
+`_ruby_mail_qp_encode`). Re-encoding must reproduce the *signer's* dialect, not a
+generic one — a correct content reversal still misses `bh=` if re-encoded wrong.
+Two dialects are known:
+
+- **`quopri` (Gmail, and Exchange itself)** — 76-byte lines, trailing whitespace escaped `=20`.
+- **`_ruby_mail_qp_encode` (Ruby mail gem, i.e. most Rails-based transactional senders)** —
+  `[str].pack("M")` semantics: soft break after 73 payload chars (74-byte line),
+  trailing whitespace before a hard newline protected by a soft break (`"a  \n"` →
+  `"a  =\n\n"`), and a trailing `=\n` when the content doesn't end in a newline.
+  Verified byte-exact against a Ruby-signed part Exchange left untouched.
+  **Extension point**: add further dialects to the `encoders` list.
+
+Part-header matching in `_find_qp_html_part_ranges` must tolerate **folded headers**
+(RFC 5322 continuation lines). The Ruby mail gem puts every Content-Type parameter on
+its own continuation line (`Content-Type: text/html;\r\n charset=UTF-8`), so an
+unfolded-only regex matched nothing and Phase 2 silently never ran for those senders.
+Don't regress this.
 
 MIME-boundary detection in `_find_qp_html_part_ranges` collects boundaries from ALL `Content-Type: multipart/*; boundary=` declarations anywhere in the body (not just the body's opening line). This handles nested multipart correctly, including HTML parts inside attached `message/rfc822` files. Don't replace with a regex heuristic; QP content contains byte sequences like `---------- Forwarded message --=` that a heuristic mis-matches.
 
 The body-mutation pipeline recurses naturally into attached `.eml` HTML parts via the boundary scanner — proven on the 5.6MB forwarded-with-3-attached-`.eml`s case where 3 of 4 inner HTML parts decode to byte-exact Gmail truth using the existing variants.
 
 ## Empirically established (use these instead of re-investigating)
+
+- **ARC is NOT a test for "did this transit Exchange".** A provider seals an ARC chain
+  when it *relays* a message onward; mail delivered straight into an
+  outlook.com/hotmail.com mailbox has no ARC headers at all. `--attempt-fix` gates on
+  Exchange trace headers (`X-MS-Exchange-Organization-*`, `X-MS-Exchange-CrossTenant-*`,
+  `X-Microsoft-Antispam`, `*.prod.outlook.com`, `*.protection.outlook.com`), with ARC
+  kept only as a secondary signal.
+- **Exchange leaves untouched text parts byte-identical** and re-encodes only the parts
+  it modifies. Diagnostic consequence: in a message whose HTML part Exchange rewrote,
+  the sibling `text/plain` part is still the signer's original bytes — a free ground-truth
+  sample for identifying the signer's QP dialect.
+- **Exchange's QP re-encoder is byte-identical to Python's `quopri`** (76-byte wrap,
+  `=20` for trailing whitespace) — confirmed by a full-part roundtrip. So a part that
+  round-trips through `quopri` unchanged is a part Exchange re-encoded.
+- **Safe Links rewrites `<a href>` in the HTML part but leaves `text/plain` URLs alone**
+  (at least in the default consumer outlook.com configuration).
+- **Exchange's COMPLETE body mutation set, proven by paired send.** One message CC'd from
+  one sender to a Gmail mailbox and an outlook.com mailbox, `multipart/mixed` wrapping a
+  `multipart/alternative` plus three base64 PDF attachments. Reversing exactly these six
+  things reproduces the Gmail-delivered bytes **byte-for-byte** (7883 of 7883), so for that
+  message shape the list is exhaustive, not merely sufficient:
+  1. `<meta http-equiv=...>` injected at the start of the HTML part
+  2. Safe Links rewrap of every external `<a href>`, with `originalsrc=` preserved
+  3. a trailing `/` appended to bare-host URLs inside `originalsrc` (`http://example.com`
+     → `http://example.com/`) — the previously-open slash-trim item, now confirmed
+  4. `\xc2\xa0` → `&nbsp;`
+  5. `&#39;` → `'`
+  6. one blank line inserted before **every** occurrence of the outer multipart boundary
+  7. one trailing space stripped from a folded `Content-Disposition: attachment; `
+- **What Exchange does NOT touch** (same paired send — reject hypotheses built on these):
+  base64 is passed through byte-identical, including 76-char wrapping and every padding
+  length; `text/plain` parts are untouched; attachment part headers keep their `name=` /
+  `filename=` parameters, their quoting, their folding, and their `Content-ID` and
+  `X-Attachment-Id`. An earlier note here claiming Exchange re-serializes attachment
+  headers and rewraps base64 was inference from an unpaired sample and is **wrong**.
+- **`collapse_mixed_boundary_crlfs` is not sufficient on its own.** Its context test only
+  collapses a boundary preceded by base64 when that base64 ends `==` — true only when the
+  attachment length is ≡ 1 (mod 3). The paired send carried three attachments sized to end
+  with each possible padding and it recovered only one. The unconditional
+  `collapse_outer_boundary_crlfs` is what actually works; both stay in the matrix.
+- **Under `relaxed` body canonicalization, restored trailing whitespace is invisible to
+  `bh=`.** Several byte-different reconstructions hash identically, so variant ORDER decides
+  whether the tool writes the signer's true bytes. Whitespace-restoring variants are
+  therefore ordered ahead of their bare counterparts; verified to flip the paired-send
+  output from 7882 bytes (verifying but not original) to 7883 (byte-exact).
 
 - **outlook.com and hotmail.com apply identical body mutations** — proven by byte-equality on paired ground-truth send. Reject "hotmail is different" hypotheses for body content.
 - **Hotmail does break Microsoft's own ARC-Seal** in the download path (outlook.com doesn't). Header-level only. Can't be fixed from our side; this is what drives hotmail → `FAIL` vs outlook → `PARTIAL` for the same content.
@@ -63,7 +143,7 @@ The body-mutation pipeline recurses naturally into attached `.eml` HTML parts vi
   - SafeLinks URL rewrapping with original preserved in `originalsrc=` — reversed (Phase 2 safelinks-unwrap)
   - Empty line inserted before each outer multipart boundary — partially reversed (only outermost boundary)
   - Inside attached `message/rfc822` headers: `Bcc: x` → `BCC: <x>` rewrite, `MIME-Version: 1.0` relocated to just above `Bcc:`/`Content-Type:`, trailing space appended to `Content-Type: message/rfc822;` and `Content-Disposition: attachment;` lines — NOT reversed; needs a header reverser at both outer and per-attached-message levels
-  - SafeLinks adds `/` to bare-host URLs (`http://example.com` → `http://example.com/` in `originalsrc=`) — NOT reversed; would need a variant that trims trailing slash from bare-host hrefs after safelinks-unwrap
+  - SafeLinks adds `/` to bare-host URLs (`http://example.com` → `http://example.com/` in `originalsrc=`) — reversed by the `safelinks-slash-trim` HTML transform; confirmed by paired send
 - **Architectural theory** (not proven but consistent with all observations): Exchange Online stores messages internally as MAPI objects and serializes back to RFC822 on egress. Mutations look like canonical-form re-serialization, not security cleansing. `message/rfc822` attachments are parsed recursively and re-serialized in the same canonical form, which is why their internal headers are mutated. Binary attachments (PDF, docx, MP4, JPEG) appear to pass through largely untouched — the MP4 in the test corpus shows only a 1-byte trailing-CRLF difference. This is inference, not proof; falsify by paired-send with PDF/docx attachments if it matters.
 - **Python's `quopri.encodestring(data, quotetabs=False)` + CRLF normalization is byte-exact to Gmail's encoder** (verified on ~9KB roundtrip, both consumer @gmail.com and Workspace `gappssmtp.com` signers).
 
