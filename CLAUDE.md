@@ -102,6 +102,21 @@ The body-mutation pipeline recurses naturally into attached `.eml` HTML parts vi
 - **Exchange's QP re-encoder is byte-identical to Python's `quopri`** (76-byte wrap,
   `=20` for trailing whitespace) — confirmed by a full-part roundtrip. So a part that
   round-trips through `quopri` unchanged is a part Exchange re-encoded.
+- **Second paired send (2026-09-26) — Gmail-origin, 74KB, no attachments.** Reversing only
+  `<meta>` injection + `\xc2\xa0`→`&nbsp;` + `&#39;`→`'` reproduces the Gmail-delivered body
+  byte-for-byte (73946 of 73946). Two sub-results worth trusting at this scale:
+  the three reversals reproduce the decoded HTML exactly (47947 B, zero residual diffs), and
+  `quopri` reproduces Gmail's QP encoding exactly on a **51857-byte** part — the encoder
+  claim below was previously checked only on ~9KB.
+  **Safe Links did not fire on this message at all**, despite live links in the body. Safe
+  Links is per-mailbox policy, so its absence says nothing about whether a message transited
+  Exchange — don't use it as a detector.
+- **Exchange writes the injected `<meta>` with the PART's charset**, not always utf-8; an
+  iso-8859-1 part carries an iso-8859-1 meta. Match it by pattern (`_MSOFT_META_RE`), never
+  by the utf-8 literal, or the strip silently no-ops on every other charset.
+- **Senders emit that same `<meta>` themselves** — it is stock boilerplate in templated HTML
+  mail, so "a meta is present" does not mean Exchange put it there, and it is not decidable
+  from one copy. Strip-vs-keep is an axis of the variant product, resolved by `bh=`.
 - **Safe Links rewrites `<a href>` in the HTML part but leaves `text/plain` URLs alone**
   (at least in the default consumer outlook.com configuration).
 - **Exchange's COMPLETE body mutation set, proven by paired send.** One message CC'd from

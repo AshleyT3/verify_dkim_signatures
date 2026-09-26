@@ -879,6 +879,16 @@ class DKIMVerifier:
     # outlook.com and hotmail.com on multiple sender accounts.
     MSOFT_META_INJECTION = b'<meta http-equiv="Content-Type" content="text/html; charset=utf-8">'
 
+    # Exchange writes the injected tag with the PART's charset, not always
+    # utf-8: an iso-8859-1 part carries an iso-8859-1 meta. Matching only the
+    # utf-8 spelling silently no-ops on every other charset, so the strip is
+    # matched by pattern. The literal above stays for Phase 1, which is a
+    # raw-byte scan of the whole body and wants the exact common case.
+    _MSOFT_META_RE = re.compile(
+        rb'<meta http-equiv="Content-Type" content="text/html; charset=[^"]*">',
+        re.IGNORECASE,
+    )
+
     def _arc_has_microsoft(self, arc_result):
         """True if microsoft.com appears as any ARC signer in the chain."""
         for inst in arc_result.get('instances', []) or []:
@@ -1395,12 +1405,27 @@ class DKIMVerifier:
         # So take the PRODUCT of the two ladders instead of a diagonal through
         # them. Both are ordered least- to most-aggressive, and `bh=` decides,
         # so a wider net costs a little time and cannot produce a false fix.
-        html_transforms = [
-            ('meta-strip only',            no_entity_reverse),
-            ('+ entity-reverse',           reverse_entities),
+        content_transforms = [
+            ('no content fixes',           no_entity_reverse),
+            ('entity-reverse',             reverse_entities),
             ('+ safelinks-unwrap',         reverse_safelinks),
             ('+ apostrophe-encode',        reverse_safelinks_and_apos),
             ('+ safelinks-slash-trim',     reverse_safelinks_trimmed_and_apos),
+        ]
+        # Stripping the <meta> was unconditional, which assumed every such tag
+        # is Exchange's. Plenty of senders emit one themselves — it is stock
+        # boilerplate in templated HTML mail — and for those, removing it
+        # corrupts every candidate before the other transforms get a chance.
+        # Whether the tag is the sender's or Exchange's is not decidable from
+        # one copy, so try both and let bh= say.
+        meta_options = [
+            ('meta-strip', lambda h: self._MSOFT_META_RE.sub(b'', h)),
+            ('meta-kept',  lambda h: h),
+        ]
+        html_transforms = [
+            (f'{mlabel} / {clabel}', (lambda h, mf=mf, cf=cf: cf(mf(h))))
+            for mlabel, mf in meta_options
+            for clabel, cf in content_transforms
         ]
         # Whitespace-restoring variants come BEFORE their bare counterparts.
         # Under `relaxed` body canonicalization a restored trailing space is
@@ -1452,12 +1477,11 @@ class DKIMVerifier:
                 ok = False          # did any transform actually change a part?
                 broke = False
                 for orig_start, orig_end, decoded, is_qp in decoded_parts:
-                    # The <meta> strip is applied here rather than being a
-                    # precondition. Requiring it used to gate the whole search:
-                    # a message whose only mutation was a Safe Links rewrite
-                    # was rejected before a single variant was tried.
-                    transformed = post_strip(
-                        decoded.replace(self.MSOFT_META_INJECTION, b''))
+                    # The <meta> strip is one axis of the variant product, not
+                    # a precondition. Requiring it used to gate the whole
+                    # search: a message whose only mutation was a Safe Links
+                    # rewrite was rejected before a single variant was tried.
+                    transformed = post_strip(decoded)
                     if transformed == decoded:
                         continue
                     try:
