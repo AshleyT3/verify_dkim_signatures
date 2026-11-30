@@ -198,6 +198,7 @@ The body-mutation pipeline recurses naturally into attached `.eml` HTML parts vi
   - Inside attached `message/rfc822` headers: `Bcc: x` → `BCC: <x>` rewrite, `MIME-Version: 1.0` relocated to just above `Bcc:`/`Content-Type:`, trailing space appended to `Content-Type: message/rfc822;` and `Content-Disposition: attachment;` lines — NOT reversed; needs a header reverser at both outer and per-attached-message levels
   - SafeLinks adds `/` to bare-host URLs (`http://example.com` → `http://example.com/` in `originalsrc=`) — reversed by the `safelinks-slash-trim` HTML transform; confirmed by paired send
 - **Architectural theory** (not proven but consistent with all observations): Exchange Online stores messages internally as MAPI objects and serializes back to RFC822 on egress. Mutations look like canonical-form re-serialization, not security cleansing. `message/rfc822` attachments are parsed recursively and re-serialized in the same canonical form, which is why their internal headers are mutated. Binary attachments (PDF, docx, MP4, JPEG) appear to pass through largely untouched — the MP4 in the test corpus shows only a 1-byte trailing-CRLF difference. This is inference, not proof; falsify by paired-send with PDF/docx attachments if it matters.
+
 ## To gather data for new mutation reversals
 
 Need paired ground truth, and **Outlook-origin is the stronger instrument.** Compose in
@@ -219,3 +220,65 @@ Note that composer-based probes cannot test document structure: both webmail com
 re-serialize pasted HTML, stripping `<!DOCTYPE>`, `<html>`, `<head>` and `<style>`. The
 `Examples-02` corpus has that shape and remains unsolved partly for this reason; putting a
 real HTML document on the wire needs an SMTP send, not a composer.
+
+## Examples-02: hypotheses already swept — re-validate, do not trust
+
+**Read this as a map of where someone already looked, not as a list of settled facts.**
+Every "no match" below is conditional on the rest of that reconstruction being right. If
+any one shared assumption was wrong — the part boundaries `_find_html_part_ranges`
+returned, the canonicalization picked from `c=`, the QP decode, the `bh=` read from the
+header — then the whole sweep proves nothing and every hypothesis in it is still open. A
+different approach may also simply succeed where this one did not. **Treat a promising
+idea as worth retrying even if it appears here**, and prefer re-deriving a negative
+cheaply over inheriting it. What follows is meant to stop a blind repeat of the same
+~4,400 combinations, not to rule the ideas out.
+
+The corpus: `Examples-02/` holds 5 files (two byte-identical copies of one message under
+different names, so 4 distinct). Senders are external — a JavaMail/SES pair from
+`iresearch.dnb.com`, one Salesforce-MTA message from `dnb.com`, and one from
+`photos@onedrive.com` that Exchange itself composed. None has a ground-truth counterpart,
+which is the real blocker: without a second copy of the *same* message there is nothing to
+diff, only hypotheses to test against `bh=`.
+
+Swept, no match:
+
+- **`<meta>` form.** ~44 spellings (charset `utf-8`/`UTF-8`/`utf8`/`UTF8`, `http-equiv`
+  case, `>` / ` />` / `/>` close forms, attribute order swapped, short `<meta charset=>`),
+  each crossed with the separator that follows (none / `\r\n` / `\n`) and with deleting the
+  tag outright. Covers both "Exchange injected it" and "Exchange rewrote the sender's".
+- **Trailing whitespace.** One space or tab appended to every line individually, to every
+  pair of lines, and to pattern-selected sets (lines ending `<br>`, ending `>`, ending `.`,
+  beginning `<b>`) — on both the raw and meta-stripped bodies. ~2,900 combinations. The
+  three D&B samples sign `c=relaxed/simple`, so body whitespace is load-bearing there,
+  which is why the volume was worth it. The `onedrive.com` sample signs `relaxed/relaxed`,
+  where trailing whitespace is canonicalized away — so this axis was never informative for
+  that one, and a whitespace hypothesis there is not eliminated, just untested.
+- **Document wrapper.** Stripping `<html>` / `<head>` / `<meta>` / `<body>` /
+  `<pre style="font-family: Calibri; ...">` prefixes with their matching suffixes, on the
+  theory that Exchange wrapped a bare fragment. The `<pre>` with Calibri 12pt looks
+  machine-generated and remains the most suspicious single element in these bodies.
+- **Transfer encoding.** That the part was originally `quoted-printable` and Exchange
+  decoded it to `7bit`: re-encoding the content with each available dialect and rewriting
+  the CTE header to `quoted-printable` / `8bit` / absent.
+- **Entities.** `&amp;` → `&` throughout; `&nbsp;` ↔ `\xc2\xa0`; apostrophe ↔ `&#39;`.
+- **Part-header spelling.** `charset=utf-8` quoted / unquoted / upper / lower in the part
+  header, independently of the `<meta>`.
+- **Doubled `<style>`.** One of the `iresearch` bodies carries `<style>\r\n<style>` and a
+  matching doubled close. De-duplicating either tag, both, or dropping the block entirely
+  found nothing, so that duplication is most likely the sender's own template bug and
+  present before signing — but it has not been confirmed against a second copy.
+- **`<html><head>` join** (the mutation the Outlook-origin send later proved real) crossed
+  with all of the above. It is genuinely present in these bodies; restoring it is necessary
+  but on its own insufficient here.
+
+One gap worth closing first: those manual sweeps predate `_exchange_qp_encode`, so none of
+the *extra* hypotheses above was ever crossed with that third dialect. The stock
+`--attempt-fix` ladder has been run with all three encoders (0 of 5), but the hand-built
+sweeps have not. The `onedrive.com` sample is Exchange-composed, which is exactly the case
+that dialect exists for — its HTML part is `7bit`, so no re-encode happens today, but that
+assumption deserves a second look rather than inheritance.
+
+Not swept, and the obvious next move: `Examples-02` needs a paired send shaped like it — an
+Outlook-origin message whose HTML carries a `<head>`, a `<style>` block and a `<pre>`.
+A webmail composer cannot produce that shape (see the section above), so it needs an SMTP
+send.
