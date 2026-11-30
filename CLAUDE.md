@@ -11,7 +11,11 @@ python verify_dkim_signatures.py [SPEC ...] \
     [--verbose] [--recurse] [--include-fixed] [--attempt-fix]
 ```
 
-Test corpora live in `ex/` (gitignored).
+Test corpora live in gitignored `Examples-*/` directories, so a fresh clone has none of
+them — they exist only on the machine that downloaded them. Current set: `Examples-02/`
+(5 samples, none yet recoverable, no ground-truth counterpart), `Examples-03/` and
+`Examples-02-test/` (paired ground truth; all three reconstruct byte-exactly and are the
+regression samples). `.gitignore:231-233` covers these; `ex/` is ignored too but unused.
 
 ## Architecture
 
@@ -27,7 +31,7 @@ Single class `DKIMVerifier`:
   - `FAIL` — chain itself broken (a seal failed). Hotmail downloads land here because Microsoft mutates its own ARC headers post-sign on hotmail (outlook.com seals stay valid → PARTIAL there).
   - `NONE` — no ARC headers
 - **Key cache** — `key-database.json`, shared DKIM+ARC. Each entry has `roles: ["dkim"|"arc"|both]`. Persistent.
-- **File selection** — positional args are specs (file, glob, or directory meaning `DIR/*.eml`), expanded by `expand_specs` and verified by `scan_paths`, which is the single place that counts files and drives the per-file loop. `scan_directory` is now one caller of it, and the old `--single-file` branch in `main` that re-derived `total_files`/`valid_dkim`/`invalid_dkim` by hand is gone -- those counters are incremented in `verify_email_file` and must not be set twice. `--attempt-fix` sidecars are excluded from glob/directory expansion (not from explicitly named files), or a second run counts the tool's own output as new mail. `--replace` deliberately has no short form: `-r` used to mean it, so reusing the letter for `--recurse` would silently change what an old command line does.
+- **File selection** — positional args are specs (file, glob, or directory meaning `DIR/*.eml`), expanded by `expand_specs` and verified by `scan_paths`, which is the single place that counts files and drives the per-file loop. `scan_directory` wraps it for a single directory but currently has no callers — `main` goes through `expand_specs`/`scan_paths`, so treat `scan_directory` as a leftover entry point, not part of the live path. `--single-file` paths are folded into `specs` in `main` (resolved against the invoking directory, not against any scanned directory). The `total_files`/`valid_dkim`/`invalid_dkim` counters are incremented in `verify_email_file` and must not be set twice. `--attempt-fix` sidecars are excluded from glob/directory expansion (not from explicitly named files), or a second run counts the tool's own output as new mail. `--replace` deliberately has no short form: `-r` used to mean it, so reusing the letter for `--recurse` would silently change what an old command line does.
 - **JSON output** (`--json PATH`, `-` for stdout) — `json_report()` returns `{schema_version, generated, options, stats, results}`, where `results` is the list of per-file dicts `verify_email_file` already builds. It is the *only* structured record of verdicts: the key database is a key cache keyed by domain:selector and stores no verdict (its `status` describes the DNS lookup). Two invariants: (1) a new per-file fact goes in the result dict, not only into report prose, or it exists for humans but not for callers; (2) nothing human-readable may `print()` to stdout from inside the class — it goes to `self.console`, which `main` points at stderr when JSON owns stdout. `JSON_SCHEMA_VERSION` bumps only on a breaking shape change.
 - **Console encoding** — `main` reconfigures stdout/stderr to UTF-8 with `errors='replace'`. The report's `✓` recommendation line is unencodable in a legacy console code page, and the resulting encode error aborted an otherwise-finished run from inside the top-level `try` (taking the key-database save and the JSON write with it). Don't remove it.
 - **`clean_gmail_export()`** — strips Gmail mbox export headers preceding the real `Delivered-To:`. **CRITICAL: only searches within the message header section (before the first blank line)**. A previous bug searched the whole body and mangled emails whose `message/rfc822` attachments contained `Delivered-To:` in their body. Don't regress this.
@@ -39,7 +43,7 @@ Reverses Exchange Online's body mutations on DKIM-failing emails. Writes `<name>
 Two phases, both under the one flag:
 
 - **Phase 1** — raw-byte strip of `<meta http-equiv="Content-Type" content="text/html; charset=utf-8">` (handles non-QP HTML bodies).
-- **Phase 2** — for QP-encoded HTML parts: decode QP → strip meta → optional entity-reversal → re-encode with `quopri.encodestring(data, quotetabs=False)` then CRLF-normalize.
+- **Phase 2** — for HTML parts of **any** transfer encoding: decode (identity for `7bit`/`8bit`) → apply the transform product below → re-encode in the signer's QP dialect (identity again for `7bit`/`8bit`). `_find_html_part_ranges` returns each part's transfer encoding alongside its byte range; `base64` HTML parts are out of scope.
 
 Phase 2 searches the **product** of an HTML-transform ladder × a body-transform ladder ×
 the QP encoders, first `bh=` match wins. It is a product, not a hand-picked diagonal,
@@ -47,9 +51,18 @@ because Exchange's mutations are independent of each other — the paired-send g
 needed safelinks-slash-trim together with outer-boundary-collapse, a pairing no cumulative
 variant list happened to contain. `bh=` decides, so a wider net cannot produce a false fix.
 
-HTML transforms (cumulative; `meta-strip` always applied):
-1. `meta-strip only`
-2. `+ entity-reverse` — applies `MSOFT_ENTITY_REVERSALS` (currently just `&nbsp;` → `\xc2\xa0`). **Extension point**: add `(entity, raw)` tuples here when new Microsoft entity normalizations are found (em-dash, smart quotes, etc.).
+HTML transforms — three independent axes, multiplied together:
+
+- the `<meta>` strip: `meta-strip` / `meta-kept`. An axis, not a precondition: senders emit
+  that tag themselves (it is stock boilerplate in templated mail), so stripping it
+  unconditionally corrupted every candidate for those messages. Which party wrote it is not
+  decidable from one copy, so both are tried and `bh=` settles it.
+- the structure fix: `as-is` / `html-head-CRLF-restore`.
+- the content ladder below, which is cumulative.
+
+Content ladder:
+1. `no content fixes`
+2. `entity-reverse` — applies `MSOFT_ENTITY_REVERSALS` (currently just `&nbsp;` → `\xc2\xa0`). **Extension point**: add `(entity, raw)` tuples here when new Microsoft entity normalizations are found (em-dash, smart quotes, etc.).
 3. `+ safelinks-unwrap` — applies `_SAFELINKS_HREF_RE.sub(rb'href="\1"', html)` to undo Defender Safe Links URL rewrapping (preserves original URL from `originalsrc=`).
 4. `+ apostrophe-encode` — `'` → `&#39;` (Microsoft DEcodes the numeric entity).
 5. `+ safelinks-slash-trim` — drops the `/` Safe Links appends to bare-host URLs.
@@ -65,9 +78,9 @@ QP parts are decoded **once** and the re-encode is hoisted out of the body-trans
 with ~50 combinations and multi-megabyte forwarded messages the repeated decode dominated.
 
 Phase 2 tries every variant under **each candidate QP encoder** (`quopri`, then
-`_ruby_mail_qp_encode`). Re-encoding must reproduce the *signer's* dialect, not a
-generic one — a correct content reversal still misses `bh=` if re-encoded wrong.
-Two dialects are known:
+`_ruby_mail_qp_encode`, then `_exchange_qp_encode`). Re-encoding must reproduce the
+*signer's* dialect, not a generic one — a correct content reversal still misses `bh=`
+if re-encoded wrong. Three dialects are known:
 
 - **`quopri` (Gmail, and Exchange itself)** — 76-byte lines, trailing whitespace escaped `=20`.
 - **`_ruby_mail_qp_encode` (Ruby mail gem, i.e. most Rails-based transactional senders)** —
@@ -75,15 +88,21 @@ Two dialects are known:
   trailing whitespace before a hard newline protected by a soft break (`"a  \n"` →
   `"a  =\n\n"`), and a trailing `=\n` when the content doesn't end in a newline.
   Verified byte-exact against a Ruby-signed part Exchange left untouched.
+- **`_exchange_qp_encode` (Exchange's own composer, i.e. mail Outlook originated)** —
+  `\r\n` stays a hard line break, but a bare `\n` is content: written `=0A` and then
+  followed by a soft break (`=0A=\r\n`), which preserves the source's visual line
+  structure. `quopri` reads a bare LF as a line break and so never emits `=0A`, silently
+  rewriting the body and losing the `bh=` match. Verified byte-exact against the
+  Gmail-delivered copy of an Outlook-composed message.
   **Extension point**: add further dialects to the `encoders` list.
 
-Part-header matching in `_find_qp_html_part_ranges` must tolerate **folded headers**
+Part-header matching in `_find_html_part_ranges` must tolerate **folded headers**
 (RFC 5322 continuation lines). The Ruby mail gem puts every Content-Type parameter on
 its own continuation line (`Content-Type: text/html;\r\n charset=UTF-8`), so an
 unfolded-only regex matched nothing and Phase 2 silently never ran for those senders.
 Don't regress this.
 
-MIME-boundary detection in `_find_qp_html_part_ranges` collects boundaries from ALL `Content-Type: multipart/*; boundary=` declarations anywhere in the body (not just the body's opening line). This handles nested multipart correctly, including HTML parts inside attached `message/rfc822` files. Don't replace with a regex heuristic; QP content contains byte sequences like `---------- Forwarded message --=` that a heuristic mis-matches.
+MIME-boundary detection in `_find_html_part_ranges` collects boundaries from ALL `Content-Type: multipart/*; boundary=` declarations anywhere in the body (not just the body's opening line). This handles nested multipart correctly, including HTML parts inside attached `message/rfc822` files. Don't replace with a regex heuristic; QP content contains byte sequences like `---------- Forwarded message --=` that a heuristic mis-matches.
 
 The body-mutation pipeline recurses naturally into attached `.eml` HTML parts via the boundary scanner — proven on the 5.6MB forwarded-with-3-attached-`.eml`s case where 3 of 4 inner HTML parts decode to byte-exact Gmail truth using the existing variants.
 
@@ -175,12 +194,28 @@ The body-mutation pipeline recurses naturally into attached `.eml` HTML parts vi
   - `\xc2\xa0` → `&nbsp;` conversion — reversed (Phase 2 entity-reverse)
   - `&#39;` → `'` apostrophe entity DEcoding — reversed (Phase 2 apostrophe-encode)
   - SafeLinks URL rewrapping with original preserved in `originalsrc=` — reversed (Phase 2 safelinks-unwrap)
-  - Empty line inserted before each outer multipart boundary — partially reversed (only outermost boundary)
+  - Empty line inserted before each outer multipart boundary — reversed; the unconditional `collapse_outer_boundary_crlfs` is the one that works, with the context-aware mixed-boundary collapse kept beside it in the matrix
   - Inside attached `message/rfc822` headers: `Bcc: x` → `BCC: <x>` rewrite, `MIME-Version: 1.0` relocated to just above `Bcc:`/`Content-Type:`, trailing space appended to `Content-Type: message/rfc822;` and `Content-Disposition: attachment;` lines — NOT reversed; needs a header reverser at both outer and per-attached-message levels
   - SafeLinks adds `/` to bare-host URLs (`http://example.com` → `http://example.com/` in `originalsrc=`) — reversed by the `safelinks-slash-trim` HTML transform; confirmed by paired send
 - **Architectural theory** (not proven but consistent with all observations): Exchange Online stores messages internally as MAPI objects and serializes back to RFC822 on egress. Mutations look like canonical-form re-serialization, not security cleansing. `message/rfc822` attachments are parsed recursively and re-serialized in the same canonical form, which is why their internal headers are mutated. Binary attachments (PDF, docx, MP4, JPEG) appear to pass through largely untouched — the MP4 in the test corpus shows only a 1-byte trailing-CRLF difference. This is inference, not proof; falsify by paired-send with PDF/docx attachments if it matters.
-- **Python's `quopri.encodestring(data, quotetabs=False)` + CRLF normalization is byte-exact to Gmail's encoder** (verified on ~9KB roundtrip, both consumer @gmail.com and Workspace `gappssmtp.com` signers).
-
 ## To gather data for new mutation reversals
 
-Need paired ground truth. Compose one email with QP-triggering content (a paragraph of prose, or an emoji/em-dash) and send in a single message to: an @gmail.com (ground truth), an outlook.com, a hotmail.com. Download all three `.eml`s. Byte-diff each Microsoft copy against the Gmail copy to characterize the mutation set.
+Need paired ground truth, and **Outlook-origin is the stronger instrument.** Compose in
+outlook.com and send one message to both a Gmail mailbox and an Outlook mailbox. The Gmail
+copy is then ground truth for what Exchange put on the wire, sender-side serialization is
+held constant, and the diff isolates the inbound/storage/export mutations alone. That is
+the experiment that found the `<html><head>` join and `_exchange_qp_encode`, in a diff of
+two bytes.
+
+A Gmail-origin send to a gmail/outlook/hotmail trio also works and exercises three
+receivers at once, but its diff mixes Exchange's inbound processing with the difference
+between Gmail's serializer and Exchange's.
+
+Either way: download each `.eml`, byte-diff the Microsoft copies against the ground-truth
+copy, and decode the QP parts before diffing — raw QP diffs are dominated by re-wrapping
+noise that hides the actual content mutations.
+
+Note that composer-based probes cannot test document structure: both webmail composers
+re-serialize pasted HTML, stripping `<!DOCTYPE>`, `<html>`, `<head>` and `<style>`. The
+`Examples-02` corpus has that shape and remains unsolved partly for this reason; putting a
+real HTML document on the wire needs an SMTP send, not a composer.
