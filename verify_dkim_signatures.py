@@ -1120,6 +1120,70 @@ class DKIMVerifier:
         )
 
     @staticmethod
+    def _javamail_qp_encode(data, bytes_per_line=75):
+        """Quoted-printable encoder matching javax.mail's QPEncoderStream.
+
+        A fourth dialect, used by Java senders (JavaMail / Jakarta Mail; their
+        MIME boundaries look like `----=_Part_<n>_<n>.<n>`). It differs from
+        quopri in ways that each cost the bh= match:
+
+        - every TAB is escaped `=09`, even mid-line (quopri leaves it literal)
+        - a SPACE is escaped `=20` only before a line break
+        - a soft break is taken *before* the character that would push the
+          line past 75 payload bytes, and an escape is never split
+        - a bare LF is written as CRLF
+
+        Verified byte-exact against a JavaMail-signed text/plain part that the
+        receiving service left untouched (870 of 870 bytes).
+        """
+        hexd = b'0123456789ABCDEF'
+        out = bytearray()
+        count = 0
+        got_space = False
+        got_cr = False
+
+        def output(c, encode):
+            nonlocal count
+            if encode:
+                count += 3
+                if count > bytes_per_line:
+                    out.extend(b'=\r\n')
+                    count = 3
+                out.append(0x3D)
+                out.append(hexd[c >> 4])
+                out.append(hexd[c & 15])
+            else:
+                count += 1
+                if count > bytes_per_line:
+                    out.extend(b'=\r\n')
+                    count = 1
+                out.append(c)
+
+        for c in data:
+            if got_space:
+                output(0x20, c in (0x0D, 0x0A))
+                got_space = False
+            if c == 0x0D:
+                got_cr = True
+                out.extend(b'\r\n')
+                count = 0
+                continue
+            if c == 0x0A:
+                if not got_cr:
+                    out.extend(b'\r\n')
+                    count = 0
+            elif c == 0x20:
+                got_space = True
+            elif c < 0x20 or c >= 0x7F or c == 0x3D:
+                output(c, True)
+            else:
+                output(c, False)
+            got_cr = False
+        if got_space:
+            output(0x20, True)
+        return bytes(out)
+
+    @staticmethod
     def _ruby_mail_qp_encode(data, maxlen=72):
         """Quoted-printable encoder matching Ruby's String#pack("M").
 
@@ -1205,8 +1269,18 @@ class DKIMVerifier:
         def no_entity_reverse(html):
             return html
 
+        # The raw bytes an entity reverses to depend on the PART's charset:
+        # U+00A0 is \xc2\xa0 in UTF-8 but the single byte \xa0 in ISO-8859-1
+        # and the windows-125x family. Writing the UTF-8 form into a Latin-1
+        # part silently corrupts every candidate. Set per part in the loop below.
+        part_charset = ['utf-8']
+
         def reverse_entities(html):
             for entity, raw in self.MSOFT_ENTITY_REVERSALS:
+                try:
+                    raw = raw.decode('utf-8').encode(part_charset[0])
+                except (LookupError, UnicodeError):
+                    pass
                 html = html.replace(entity, raw)
             return html
 
@@ -1434,12 +1508,34 @@ class DKIMVerifier:
         # So take the PRODUCT of the two ladders instead of a diagonal through
         # them. Both are ordered least- to most-aggressive, and `bh=` decides,
         # so a wider net costs a little time and cannot produce a false fix.
+        # Entities, links and apostrophes are independent axes, not a ladder.
+        # The ladder made every link reversal also reverse entities, so a
+        # sender who wrote `&nbsp;` themselves (which Exchange leaves alone)
+        # could never be matched once Safe Links had fired. Proven by an SMTP
+        # paired send: the right answer was "unwrap links, keep &nbsp;".
+        def unwrap_links(html):
+            return self._SAFELINKS_HREF_RE.sub(rb'href="\1"', html)
+
+        def unwrap_links_trim_slash(html):
+            def sub_fn(m):
+                url = m.group(1)
+                if bare_host_url_re.match(url):
+                    url = url[:-1]
+                return b'href="' + url + b'"'
+            return self._SAFELINKS_HREF_RE.sub(sub_fn, html)
+
+        entity_options = [('entities-kept', lambda h: h), ('entity-reverse', reverse_entities)]
+        link_options = [('links-as-is', lambda h: h),
+                        ('safelinks-unwrap', unwrap_links),
+                        ('safelinks-unwrap+slash-trim', unwrap_links_trim_slash)]
+        apos_options = [('apos-as-is', lambda h: h),
+                        ('apostrophe-encode', lambda h: h.replace(b"'", b'&#39;'))]
         content_transforms = [
-            ('no content fixes',           no_entity_reverse),
-            ('entity-reverse',             reverse_entities),
-            ('+ safelinks-unwrap',         reverse_safelinks),
-            ('+ apostrophe-encode',        reverse_safelinks_and_apos),
-            ('+ safelinks-slash-trim',     reverse_safelinks_trimmed_and_apos),
+            (f'{el} + {ll} + {al}',
+             (lambda h, ef=ef, lf=lf, af=af: af(lf(ef(h)))))
+            for ll, lf in link_options
+            for el, ef in entity_options
+            for al, af in apos_options
         ]
         # Stripping the <meta> was unconditional, which assumed every such tag
         # is Exchange's. Plenty of senders emit one themselves — it is stock
@@ -1447,7 +1543,14 @@ class DKIMVerifier:
         # corrupts every candidate before the other transforms get a chance.
         # Whether the tag is the sender's or Exchange's is not decidable from
         # one copy, so try both and let bh= say.
+        # When the document has a <head>, Exchange injects the tag as
+        # `<head>\r\n<meta ...>`: the CRLF arrives WITH the tag. Removing only
+        # the tag leaves that CRLF behind and the candidate never matches.
+        # Proven by an SMTP paired send of a consistent-style HTML document.
+        _meta_after_head_re = re.compile(
+            rb'(<head[^>]*>)\r\n' + self._MSOFT_META_RE.pattern, re.IGNORECASE)
         meta_options = [
+            ('meta-strip-with-CRLF', lambda h: _meta_after_head_re.sub(rb'\1', h, count=1)),
             ('meta-strip', lambda h: self._MSOFT_META_RE.sub(b'', h)),
             ('meta-kept',  lambda h: h),
         ]
@@ -1463,11 +1566,29 @@ class DKIMVerifier:
             ('html-head-CRLF-restore',
                                    lambda h: _html_head_join_re.sub(rb'\1\r\n\2', h)),
         ]
+        # Exchange rewrites every self-closing void tag to plain `>`:
+        # `<img ... />`, `<hr ... />`, `<br/>` and `<br />` all become `<... >`.
+        # Proven by an SMTP paired send. The original form is lost, so it is an
+        # axis: leave as-is, or restore ` />` / `/>` on every void tag. All-or-
+        # none rather than per tag because a generator writes one style
+        # consistently, and per-tag choices multiply out of reach. The <meta>
+        # Exchange injected is excluded (it is stripped or kept by meta_options).
+        _void_tag_re = re.compile(
+            rb'<(?:img|hr|br|input|link|area|base|col|embed|source|track|wbr)\b[^>]*?(?<!/)>',
+            re.IGNORECASE)
+        def close_void(form):
+            return lambda h: _void_tag_re.sub(lambda m: m.group(0)[:-1] + form, h)
+        void_options = [
+            ('void-as-is', lambda h: h),
+            ('void-space-slash', close_void(b' />')),
+            ('void-slash', close_void(b'/>')),
+        ]
         html_transforms = [
-            (f'{mlabel} / {slabel} / {clabel}',
-             (lambda h, mf=mf, sf=sf, cf=cf: cf(sf(mf(h)))))
+            (f'{mlabel} / {slabel} / {vlabel} / {clabel}',
+             (lambda h, mf=mf, sf=sf, vf=vf, cf=cf: cf(vf(sf(mf(h))))))
             for mlabel, mf in meta_options
             for slabel, sf in structure_options
+            for vlabel, vf in void_options
             for clabel, cf in content_transforms
         ]
         # Whitespace-restoring variants come BEFORE their bare counterparts.
@@ -1494,6 +1615,7 @@ class DKIMVerifier:
             ('quopri', python_stdlib),
             ('ruby-mail-gem', ruby_mail_gem),
             ('exchange-composer', self._exchange_qp_encode),
+            ('javamail', self._javamail_qp_encode),
         ]
 
         # Decode each part once, not once per variant. With ~50 variants and
@@ -1509,7 +1631,11 @@ class DKIMVerifier:
             part = body_bytes[orig_start:orig_end]
             is_qp = (cte == 'quoted-printable')
             decoded = quopri.decodestring(part) if is_qp else part
-            decoded_parts.append((orig_start, orig_end, decoded, is_qp))
+            hdr_at = body_bytes.rfind(b'\r\n\r\n', 0, orig_start - 1)
+            cs = re.search(rb'(?i)charset="?([A-Za-z0-9_.:-]+)',
+                           body_bytes[max(0, hdr_at):orig_start])
+            charset = cs.group(1).decode('ascii').lower() if cs else 'utf-8'
+            decoded_parts.append((orig_start, orig_end, decoded, is_qp, charset))
 
         variant_count = 0
         for enc_label, encoder in encoders:
@@ -1520,7 +1646,8 @@ class DKIMVerifier:
                 offset_delta = 0
                 ok = False          # did any transform actually change a part?
                 broke = False
-                for orig_start, orig_end, decoded, is_qp in decoded_parts:
+                for orig_start, orig_end, decoded, is_qp, charset in decoded_parts:
+                    part_charset[0] = charset
                     # The <meta> strip is one axis of the variant product, not
                     # a precondition. Requiring it used to gate the whole
                     # search: a message whose only mutation was a Safe Links
@@ -1548,9 +1675,9 @@ class DKIMVerifier:
                         continue
                     variant_count += 1
                     if self._body_hash_matches(fixed, target_bh, canon_name):
-                        enc_note = enc_label if any(q for *_, q in decoded_parts) else 'no re-encode'
+                        enc_note = enc_label if any(p[3] for p in decoded_parts) else 'no re-encode'
                         return fixed, f'{html_label} / {body_label} [{enc_note}]'
-            if not any(q for *_, q in decoded_parts):
+            if not any(p[3] for p in decoded_parts):
                 break   # no QP parts: the encoder axis is meaningless, don't repeat
 
         return None, f'tried {variant_count} variant(s), no match'
