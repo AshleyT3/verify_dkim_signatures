@@ -136,17 +136,35 @@ Use `--overwrite-keys` to opt in to refreshing cached keys from DNS.
 
 ## Mutations currently reversed by `--attempt-fix`
 
-For reference, these are the specific body changes the fix mode knows how to reverse on Outlook.com / Hotmail downloads:
+A summary; the source of truth is `_attempt_phase2_qp_fix` and `_attempt_phase2_extended` in the script, and the evidence behind each item is in `CLAUDE.md`.
 
-- Injected `<meta http-equiv="Content-Type" …>` tags in HTML parts
-- `&nbsp;` ↔ raw non-breaking space substitution
-- `&#39;` ↔ `'` apostrophe substitution
-- Defender SafeLinks URL rewrapping (using the `originalsrc=` that SafeLinks itself preserves)
-- Trailing-slash added to bare-host URLs by SafeLinks
-- Blank line inserted before each `multipart/mixed` boundary
-- Trailing space stripped from certain attached-message header lines
-- `Bcc:` header reformatting inside attached `.eml` parts
-- `MIME-Version:` repositioning inside attached `.eml` parts
+**Reversed directly** (the delivered copy shows what to undo):
+
+- Injected `<meta http-equiv="Content-Type" …>` in HTML parts, written with the part's charset; after `<head>` it arrives together with a line break
+- Line break removed between `<html>` and `<head>`
+- Defender Safe Links URL rewrapping (using the `originalsrc=` that Safe Links preserves), including the `/` it appends to bare-host URLs
+- Raw non-breaking space → `&nbsp;` (restored as the right byte for the part's charset) and `&#39;` → `'`
+- Self-closing void tags (`<br/>`, `<img … />`) rewritten to `>`, for the whole message or separately on each side of a quoted-message divider
+- Blank line inserted before each `multipart/mixed` boundary; trailing space stripped from attached-message header lines; `Bcc:` reformatting and `MIME-Version:` repositioning inside attached `.eml` parts
+
+**Re-encoded in the signer's quoted-printable dialect:** Python `quopri` (also what Gmail and Exchange's relay use), Ruby's mail gem, Exchange's own composer, and JavaMail.
+
+**Guessed** (the delivered copy can't show the original; see the next section): entity spellings (`&nbsp;` / raw / `&#160;` / `&#xA0;`; `&amp;` / raw `&` / `&#38;`; `©`; `’`), the sender's own `<meta>`, tag case, quote style, and bare boolean attributes. Each is tried as one choice per message, or per region of a reply.
+
+## Strategies to DKIM verify outlook.com emails
+
+**Why it's hard.** DKIM signs exact bytes. Outlook.com re-serializes HTML through a normalizer that is *many-to-one*: `&#160;`, `&#xA0;` and a raw non-breaking space all come out as `&nbsp;`; `<BR/>`, `<br />` and `<br>` all come out as `<br>`; `border=0` and `border='0'` both come out as `border="0"`; a `<meta>` the sender wrote is replaced by Outlook's own. The delivered copy can't say which original was used, and the signature can only confirm a guess, not point to the answer. Every such place multiplies the guesses. A sender's generator usually writes one style consistently, which keeps it to one choice per place; a message that mixes styles within a region is effectively unrecoverable.
+
+**Approaches**, roughly in the order to try them:
+
+1. **Run `--attempt-fix`.** It applies the known reversals, then searches likely style choices. A match is cryptographic, so it can't produce a false fix.
+2. **Check the headers alone.** The signature also covers the signed headers and the body hash written in `bh=`. That verifying proves the sender's domain sent this From/To/Subject/Date committing to *some* body, even when the delivered body can't be restored. (Not yet built into this tool.)
+3. **Paired send to learn a new mutation.** Send one message to a Gmail and an Outlook.com mailbox at once (BCC both). The Gmail copy is the answer key: use it to see what changed and to grade a fix, never as input to the fix. The fix must work from the Outlook copy alone.
+4. **Send probes by SMTP with exact bytes.** Webmail composers and the Gmail API rewrite HTML before it leaves, so they can't test real-world shapes.
+5. **Use two kinds of probe.** A *recovery* probe has a realistic, consistent style and checks that the tool recovers it. A *discovery* probe varies the non-rendered markup (case, quoting, entities, whitespace, line breaks) to see what Outlook rewrites. A probe copied from Outlook's own output passes trivially and teaches nothing.
+6. **Share a sensitive email by its shape only.** Replace every letter with `x` and every digit with `0` while keeping bytes in place, so the markup, entities, encoding layout and line lengths survive and the content doesn't.
+
+**When nothing works**, the honest result is "cannot verify": either the original used a form the normalizer erased, or Outlook made a change not yet seen. Outlook's `Authentication-Results: dkim=pass` header records that it verified the message on arrival, but that header isn't signed, so it's Microsoft's claim rather than proof. The only cryptographic tie-breakers are the sender's original or a copy captured before Outlook rewrote it.
 
 ## License
 

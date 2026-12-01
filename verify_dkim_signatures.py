@@ -1583,6 +1583,35 @@ class DKIMVerifier:
             ('void-space-slash', close_void(b' />')),
             ('void-slash', close_void(b'/>')),
         ]
+        # A reply often joins two generators' HTML: the reply editor's above a
+        # quoted message rendered by a different serializer. Each writes its own
+        # void-tag style, so one style for the whole part cannot match. Split at
+        # quoted-message dividers (a dashed label like "--- Original Message ---",
+        # or <blockquote>) and choose the style per side. Proven by an SMTP paired
+        # send whose quoted region alone used " />".
+        _divider_re = re.compile(rb'-{5,}[^<>\r\n-]{1,60}-{5,}|<blockquote\b', re.IGNORECASE)
+
+        def close_void_by_region(before, after):
+            def f(h):
+                m = _divider_re.search(h)
+                if not m:
+                    return h
+                head, tail = h[:m.start()], h[m.start():]
+                if before:
+                    head = _void_tag_re.sub(lambda t: t.group(0)[:-1] + before, head)
+                if after:
+                    tail = _void_tag_re.sub(lambda t: t.group(0)[:-1] + after, tail)
+                return head + tail
+            return f
+
+        if _divider_re.search(quopri.decodestring(body_bytes)):
+            label = {None: 'as-is', b' />': 'space-slash', b'/>': 'slash'}
+            for before in (None, b' />', b'/>'):
+                for after in (None, b' />', b'/>'):
+                    if before != after:
+                        void_options.append(
+                            (f'void-{label[before]}-then-{label[after]}',
+                             close_void_by_region(before, after)))
         html_transforms = [
             (f'{mlabel} / {slabel} / {vlabel} / {clabel}',
              (lambda h, mf=mf, sf=sf, vf=vf, cf=cf: cf(vf(sf(mf(h))))))
@@ -1682,6 +1711,225 @@ class DKIMVerifier:
 
         return None, f'tried {variant_count} variant(s), no match'
 
+    # Exchange's HTML normalizer is MANY-TO-ONE in several independent places
+    # (proven by an SMTP discovery probe whose two delivered copies were
+    # diffed): it lowercases tag and attribute names, double-quotes every
+    # value, rewrites &#160; / &#xA0; / a raw U+00A0 all to &nbsp;, &#38; and a
+    # raw & to &amp;, &copy; / &#169; to the raw byte, &rsquo; to &#8217;,
+    # drops a sender-written <meta> (and the whitespace around it) in favour of
+    # its own, and turns a bare boolean attribute into attr="". The original
+    # spelling is gone from the delivered copy, so it can only be guessed.
+    #
+    # Per occurrence that is hopeless (4^n). But a generator writes one style
+    # consistently, so each feature is ONE choice per message, or per region of
+    # a reply (the reply editor above a quoted message has its own style). The
+    # extended search enumerates those choices ordered by how many differ from
+    # what the delivered copy shows, so the likely reconstructions come first
+    # and the cost stays bounded. It runs only after the proven Phase 2 search
+    # has failed, so it cannot change any result Phase 2 already produces.
+    # Cap on how many style choices may differ at once. 4 keeps a miss to
+    # seconds; 6 searched ~750k variants (10-20 minutes) on a 20 KB reply,
+    # which is too slow for directory scans. Raise it for one stubborn email.
+    EXTENDED_MAX_DEVIATIONS = 4
+
+    _DIVIDER_RE = re.compile(rb'-{5,}[^<>\r\n-]{1,60}-{5,}|<blockquote\b', re.IGNORECASE)
+    _TAG_RE = re.compile(rb'<(/?)([A-Za-z][A-Za-z0-9]*)((?:[^>"\']|"[^"]*"|\'[^\']*\')*)>')
+    _ATTR_NAME_RE = re.compile(rb'(\s)([A-Za-z][A-Za-z0-9-]*)(?==)')
+    _VOID_RE = re.compile(
+        rb'<(?:img|hr|br|input|link|area|base|col|embed|source|track|wbr)\b[^>]*?(?<!/)>',
+        re.IGNORECASE)
+
+    def _attempt_phase2_extended(self, body_bytes, target_bh, canon_name):
+        """Deviation-ordered search over the many-to-one normalizations above.
+
+        Returns (fixed_body_or_None, label)."""
+        html_ranges = self._find_html_part_ranges(body_bytes)
+        if not html_ranges:
+            return None, 'no HTML parts'
+
+        parts = []
+        for start, end, cte in html_ranges:
+            raw = body_bytes[start:end]
+            is_qp = cte == 'quoted-printable'
+            hdr_at = body_bytes.rfind(b'\r\n\r\n', 0, start - 1)
+            cs = re.search(rb'(?i)charset="?([A-Za-z0-9_.:-]+)', body_bytes[max(0, hdr_at):start])
+            charset = cs.group(1).decode('ascii').lower() if cs else 'utf-8'
+            parts.append((start, end, quopri.decodestring(raw) if is_qp else raw, is_qp, charset))
+
+        def raw_char(ch, charset):
+            try:
+                return ch.encode(charset)
+            except (LookupError, UnicodeError):
+                return ch.encode('utf-8')
+
+        def regions(h):
+            m = self._DIVIDER_RE.search(h)
+            return [(0, len(h))] if not m else [(0, m.start()), (m.start(), len(h))]
+
+        def make_region(k, fn):
+            """An axis value that applies fn only inside region k."""
+            def f(h, charset):
+                rs = regions(h)
+                if k >= len(rs):
+                    return h
+                a, b = rs[k]
+                return h[:a] + fn(h[a:b], charset) + h[b:]
+            return f
+
+        # ---- axes: list of (name, [(label, fn(h, charset)), ...]); index 0 is
+        # the default (what the delivered copy shows, after the reversals that
+        # are certain: Safe Links unwrap and Exchange's own <meta> removed).
+        meta_re = self._MSOFT_META_RE
+        head_meta_re = re.compile(rb'(<head[^>]*>)\r\n' + meta_re.pattern, re.IGNORECASE)
+
+        def strip_meta(h, cs):
+            h2 = head_meta_re.sub(rb'\1', h, count=1)
+            return h2 if h2 != h else meta_re.sub(b'', h, count=1)
+
+        def own_meta(tag, sep):
+            def f(h, cs):
+                h = strip_meta(h, cs)
+                return re.sub(rb'(<head[^>]*>)', lambda m: m.group(1) + sep + tag + sep, h, count=1)
+            return f
+
+        def unwrap(h, cs):
+            return self._SAFELINKS_HREF_RE.sub(rb'href="\1"', h)
+
+        def unwrap_trim(h, cs):
+            def sub_fn(m):
+                url = m.group(1)
+                if re.match(rb'^https?://[^/?#]+/$', url):
+                    url = url[:-1]
+                return b'href="' + url + b'"'
+            return self._SAFELINKS_HREF_RE.sub(sub_fn, h)
+
+        axes = []
+        head_alts = [('meta-strip', strip_meta), ('meta-kept', lambda h, cs: h)]
+        cs_words = []
+        for p in parts:
+            cs_words += [p[4].upper().encode(), p[4].lower().encode()]
+        cs_words += [b'UTF-8', b'utf-8']
+        seen = set()
+        for w in cs_words:
+            if w in seen:
+                continue
+            seen.add(w)
+            for tag in (b'<meta http-equiv="Content-Type" content="text/html; charset=' + w + b'">',
+                        b'<meta charset="' + w + b'">'):
+                for sep in (b'', b'\r\n'):
+                    head_alts.append((f'own-meta[{tag.decode()}|{"CRLF" if sep else "none"}]',
+                                      own_meta(tag, sep)))
+        axes.append(('head', head_alts))
+        axes.append(('html-head', [
+            ('as-is', lambda h, cs: h),
+            ('html-head-CRLF-restore',
+             lambda h, cs: re.sub(rb'(<html[^>]*>)(<head[\s>])', rb'\1\r\n\2', h, count=1, flags=re.I))]))
+        axes.append(('links', [('safelinks-unwrap', unwrap), ('safelinks-unwrap+slash-trim', unwrap_trim)]))
+        axes.append(('apostrophe', [('as-is', lambda h, cs: h),
+                                    ('&#39;', lambda h, cs: h.replace(b"'", b'&#39;'))]))
+        nregions = max(len(regions(p[2])) for p in parts)
+        for k in range(nregions):
+            tag = f'r{k}'
+            axes.append((f'void-{tag}', [
+                ('as-is', lambda h, cs: h),
+                (' />', make_region(k, lambda s, cs: self._VOID_RE.sub(lambda m: m.group(0)[:-1] + b' />', s))),
+                ('/>', make_region(k, lambda s, cs: self._VOID_RE.sub(lambda m: m.group(0)[:-1] + b'/>', s)))]))
+            axes.append((f'nbsp-{tag}', [
+                ('&nbsp;', lambda h, cs: h),
+                ('raw', make_region(k, lambda s, cs: s.replace(b'&nbsp;', raw_char('\xa0', cs)))),
+                ('&#160;', make_region(k, lambda s, cs: s.replace(b'&nbsp;', b'&#160;'))),
+                ('&#xA0;', make_region(k, lambda s, cs: s.replace(b'&nbsp;', b'&#xA0;')))]))
+            axes.append((f'amp-{tag}', [
+                ('&amp;', lambda h, cs: h),
+                ('&#38;', make_region(k, lambda s, cs: s.replace(b'&amp;', b'&#38;'))),
+                ('raw &', make_region(k, lambda s, cs: s.replace(b'&amp;', b'&')))]))
+        axes.append(('copyright', [
+            ('raw', lambda h, cs: h),
+            ('&copy;', lambda h, cs: h.replace(raw_char('\xa9', cs), b'&copy;')),
+            ('&#169;', lambda h, cs: h.replace(raw_char('\xa9', cs), b'&#169;'))]))
+        axes.append(('rsquo', [('&#8217;', lambda h, cs: h),
+                               ('&rsquo;', lambda h, cs: h.replace(b'&#8217;', b'&rsquo;'))]))
+        axes.append(('boolean-attr', [('attr=""', lambda h, cs: h),
+                                      ('bare', lambda h, cs: re.sub(rb'(\s[A-Za-z-]+)=""', rb'\1', h))]))
+
+        def upper_tags(h, cs):
+            return self._TAG_RE.sub(
+                lambda m: b'<' + m.group(1) + m.group(2).upper()
+                + self._ATTR_NAME_RE.sub(lambda a: a.group(1) + a.group(2).upper(), m.group(3)) + b'>', h)
+
+        def single_quotes(h, cs):
+            return self._TAG_RE.sub(
+                lambda m: b'<' + m.group(1) + m.group(2)
+                + re.sub(rb'="([^"\']*)"', rb"='\1'", m.group(3)) + b'>', h)
+
+        axes.append(('tag-case', [('lower', lambda h, cs: h), ('UPPER', upper_tags)]))
+        axes.append(('quotes', [('double', lambda h, cs: h), ('single', single_quotes)]))
+
+        # Drop alternatives that change nothing in this message: they would
+        # only re-test the same bytes and inflate the search.
+        base = [p[2] for p in parts]
+        live = []
+        for name, alts in axes:
+            default = alts[0][1]
+            keep = [alts[0]]
+            for label, fn in alts[1:]:
+                if any(fn(b, p[4]) != default(b, p[4]) for b, p in zip(base, parts)):
+                    keep.append((label, fn))
+            if len(keep) > 1 or name in ('head', 'links'):
+                live.append((name, keep))
+
+        # Line-local encoders are cached per line: across variants nearly every
+        # line is identical, and re-encoding whole parts dominated the runtime.
+        def python_stdlib(raw):
+            out = quopri.encodestring(raw, quotetabs=False)
+            return out.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
+
+        encoders = [('javamail', self._javamail_qp_encode), ('quopri', python_stdlib),
+                    ('exchange-composer', self._exchange_qp_encode)]
+
+        def cached(fn):
+            memo = {}
+
+            def enc(h):
+                out = []
+                for line in h.split(b'\r\n'):
+                    r = memo.get(line)
+                    if r is None:
+                        r = memo[line] = fn(line)
+                    out.append(r)
+                return b'\r\n'.join(out)
+            return enc
+
+        any_qp = any(p[3] for p in parts)
+        tried = 0
+        from itertools import combinations, product
+        n = len(live)
+        for k in range(0, self.EXTENDED_MAX_DEVIATIONS + 1):
+            for enc_label, enc_fn in (encoders if any_qp else encoders[:1]):
+                enc = cached(enc_fn)
+                for chosen in combinations(range(n), k):
+                    choice_lists = [range(1, len(live[i][1])) for i in chosen]
+                    for picks in product(*choice_lists):
+                        sel = [0] * n
+                        for i, j in zip(chosen, picks):
+                            sel[i] = j
+                        spliced = body_bytes
+                        delta = 0
+                        for (start, end, dec, is_qp, cs) in parts:
+                            h = dec
+                            for i, (name, alts) in enumerate(live):
+                                h = alts[sel[i]][1](h, cs)
+                            new = enc(h) if is_qp else h
+                            s, e = start + delta, end + delta
+                            spliced = spliced[:s] + new + spliced[e:]
+                            delta += len(new) - (end - start)
+                        tried += 1
+                        if self._body_hash_matches(spliced, target_bh, canon_name):
+                            desc = ', '.join(f'{live[i][0]}={live[i][1][sel[i]][0]}'
+                                             for i in range(n) if sel[i] or live[i][0] in ('head', 'links'))
+                            return spliced, f'extended search: {desc} [{enc_label if any_qp else "no re-encode"}]'
+        return None, f'extended search tried {tried} variant(s), no match'
+
     def attempt_microsoft_fix(self, message_bytes, file_path, dkim_params, arc_result):
         """Reverse Microsoft Exchange's HTML <meta> injection on DKIM-failing
         emails. Two phases tried in order:
@@ -1760,6 +2008,10 @@ class DKIMVerifier:
                 out['phases_attempted'].append(
                     f'Phase 2 (HTML part rewrite, {len(html_ranges)} part(s): {kinds})')
                 phase2_body, phase2_info = self._attempt_phase2_qp_fix(body_bytes, target_bh, canon_name)
+                if phase2_body is None:
+                    out['phases_attempted'].append('Phase 2 extended (style-choice search)')
+                    phase2_body, phase2_info = self._attempt_phase2_extended(
+                        body_bytes, target_bh, canon_name)
                 if phase2_body is not None:
                     candidate_body = phase2_body
                     out['phase'] = 'phase2'

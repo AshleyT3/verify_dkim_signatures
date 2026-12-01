@@ -15,7 +15,9 @@ Test corpora live in gitignored `Examples-*/` directories, so a fresh clone has 
 them — they exist only on the machine that downloaded them. Current set: `Examples-02/`
 (5 samples, none yet recoverable, no ground-truth counterpart), `Examples-03/` and
 `Examples-02-test/` (paired ground truth; all three reconstruct byte-exactly and are the
-regression samples). `.gitignore:231-233` covers these; `ex/` is ignored too but unused.
+regression samples). `Examples-04-DnB/` holds a JavaMail-signed case email (unrecovered) and
+the 2026-11-30 SMTP probe pairs; the probe `*-outlook.eml` files that recover are regression
+samples too. `.gitignore:231-233` covers these; `ex/` is ignored too but unused.
 
 ## Architecture
 
@@ -58,14 +60,24 @@ HTML transforms — three independent axes, multiplied together:
   unconditionally corrupted every candidate for those messages. Which party wrote it is not
   decidable from one copy, so both are tried and `bh=` settles it.
 - the structure fix: `as-is` / `html-head-CRLF-restore`.
-- the content ladder below, which is cumulative.
+- the void-tag axis: `as-is` / ` />` / `/>` on every void tag (Exchange rewrites both
+  self-closing forms to `>`), plus, when the HTML has a quoted-message divider (a dashed
+  label like `--- Original Message ---`, or `<blockquote>`), a separate choice on each side
+  of it, because a reply joins two generators' HTML.
+- the content axes below, which are INDEPENDENT (multiplied), not a ladder. The old
+  cumulative ladder made every link reversal also reverse entities, so a sender-written
+  `&nbsp;` could never survive once Safe Links had fired.
 
-Content ladder:
-1. `no content fixes`
-2. `entity-reverse` — applies `MSOFT_ENTITY_REVERSALS` (currently just `&nbsp;` → `\xc2\xa0`). **Extension point**: add `(entity, raw)` tuples here when new Microsoft entity normalizations are found (em-dash, smart quotes, etc.).
-3. `+ safelinks-unwrap` — applies `_SAFELINKS_HREF_RE.sub(rb'href="\1"', html)` to undo Defender Safe Links URL rewrapping (preserves original URL from `originalsrc=`).
-4. `+ apostrophe-encode` — `'` → `&#39;` (Microsoft DEcodes the numeric entity).
-5. `+ safelinks-slash-trim` — drops the `/` Safe Links appends to bare-host URLs.
+The `<meta>` strip has three options: `meta-strip-with-CRLF` (when the document has a
+`<head>`, Exchange injects `<head>\r\n<meta…>`, the CRLF arriving with the tag),
+`meta-strip`, `meta-kept`.
+
+Content axes:
+- entities: `entities-kept` / `entity-reverse` — applies `MSOFT_ENTITY_REVERSALS`
+  (currently `&nbsp;` → U+00A0), encoding the raw character in the **part's charset**
+  (`\xa0` in ISO-8859-1, `\xc2\xa0` in UTF-8). **Extension point**: add `(entity, raw)` tuples.
+- links: `links-as-is` / `safelinks-unwrap` / `safelinks-unwrap+slash-trim`.
+- apostrophes: `apos-as-is` / `apostrophe-encode` (`'` → `&#39;`).
 
 Body transforms (independent of the above):
 1. `no body fixes`
@@ -94,7 +106,22 @@ if re-encoded wrong. Three dialects are known:
   structure. `quopri` reads a bare LF as a line break and so never emits `=0A`, silently
   rewriting the body and losing the `bh=` match. Verified byte-exact against the
   Gmail-delivered copy of an Outlook-composed message.
+- **`_javamail_qp_encode` (javax.mail QPEncoderStream; Java senders, boundaries look like
+  `----=_Part_<n>_<n>.<n>`)** — every TAB escaped `=09` even mid-line, a space escaped only
+  before a line break, soft break taken before the character that would pass 75 payload
+  bytes. Verified byte-exact against an untouched JavaMail text/plain part.
   **Extension point**: add further dialects to the `encoders` list.
+
+**Extended search (`_attempt_phase2_extended`)** runs only when the Phase 2 product fails,
+so it cannot change any result Phase 2 produces. It guesses originals Exchange's normalizer
+erased (see the discovery-probe bullet below): non-breaking-space spelling (`&nbsp;` / raw /
+`&#160;` / `&#xA0;`) and `&` spelling (`&amp;` / raw / `&#38;`) per region, void-tag style per
+region, the sender's own `<meta>` (16 spellings and placements), `©`, `’`, bare boolean
+attributes, tag case, quote style. Each is ONE choice per message or region (a generator is
+consistent); combinations are tried in order of how many choices differ from the delivered
+copy, capped by `EXTENDED_MAX_DEVIATIONS` (4: a miss takes seconds; 6 took 10–20 minutes on a
+20 KB reply). Line-local encoders are cached per line. **Unvalidated**: no recovery probe has
+yet shown it recovering a message; it ran without a match on the one real email it was built for.
 
 Part-header matching in `_find_html_part_ranges` must tolerate **folded headers**
 (RFC 5322 continuation lines). The Ruby mail gem puts every Content-Type parameter on
@@ -187,6 +214,36 @@ The body-mutation pipeline recurses naturally into attached `.eml` HTML parts vi
   therefore ordered ahead of their bare counterparts; verified to flip the paired-send
   output from 7882 bytes (verifying but not original) to 7883 (byte-exact).
 
+- **SMTP paired sends (2026-11-30): the method, and what it showed.** A local script sends
+  exact bytes through Gmail SMTP (app password), To = the sender itself, BCC a Gmail and an
+  outlook.com mailbox, so both receive one signed message. The Gmail copy is the answer key,
+  used only to grade; the fix must work from the Outlook copy alone. Webmail composers and
+  the Gmail API rewrite HTML before sending (the API stripped `<head>`, `<style>`, `<img>`,
+  `/>` and wrapped links), so only SMTP tests real-world shapes. Probes live in gitignored
+  `Examples-04-DnB/2026113*-smtp-probe*` folders. Lessons:
+  1. A probe built from Outlook's own output passes trivially: Outlook has nothing left to
+     change. Use **recovery** probes (realistic, one consistent style) to test the tool and
+     **discovery** probes (deliberately varied non-rendered markup) to map the normalizer.
+  2. A probe that mixes styles in one region is unrecoverable by any search; don't start
+     with one.
+- **Exchange's HTML normalizer is many-to-one (discovery probe, 2026-11-30).** Kept: DOCTYPE,
+  comments, `<style>` content and newlines, blank lines, indentation tabs, trailing spaces,
+  lines over 998 bytes, unclosed `<p>`/`<li>` (no closing tags added), `tel:`/`mailto:`
+  links, `&quot;` `&gt;` `&lt;`, attribute order, the text/plain part. Rewritten, original
+  form lost:
+  - head: line breaks between `<!DOCTYPE>`, `<html>`, `<head>` removed; a sender-written
+    `<meta>` and the whitespace around it replaced by Exchange's own `\r\n<meta…>`
+  - tags: tag and attribute names lowercased; every value double-quoted; `nowrap` →
+    `nowrap=""`; extra spaces and line breaks inside a tag collapsed; `/>` → `>`
+  - entities: `&#160;` / `&#xA0;` / raw U+00A0 → `&nbsp;`; `&#38;` / raw `&` → `&amp;`;
+    `&copy;` / `&#169;` → raw `\xa9`; `&rsquo;` → `&#8217;`; `&#39;` → `'`
+  - Safe Links lowercases scheme and host in `originalsrc` (`HTTP://WWW.X` → `http://www.x`)
+- **Unresolved: a reply from a JavaMail/CRM sender (2026-11-30).** Reply-editor region above a
+  quoted template, `relaxed/simple`, `7bit` text part, no `<body>`. The body does not verify
+  after Phase 2 and the extended search (a header-only signature check was not run on it; the
+  user holds the email, which was shared only as a scrubbed shape). Recovery probes
+  of the same shape all recover, so the original uses a form the normalizer erased that no
+  current axis guesses. Reported as "cannot verify".
 - **outlook.com and hotmail.com apply identical body mutations** — proven by byte-equality on paired ground-truth send. Reject "hotmail is different" hypotheses for body content.
 - **Hotmail does break Microsoft's own ARC-Seal** in the download path (outlook.com doesn't). Header-level only. Can't be fixed from our side; this is what drives hotmail → `FAIL` vs outlook → `PARTIAL` for the same content.
 - **Microsoft's known body mutations** (forward direction — what Microsoft does to bytes during their parse/re-serialize cycle):
